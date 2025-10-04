@@ -16,7 +16,6 @@ import { Status, decidePreliminary, decideApplication, limits } from "./logic.js
 const PORT = process.env.PORT || 8081;
 const OUTBOUND_BASE = process.env.OUTBOUND_BASE || "";
 const OUTBOUND_FALLBACK_CALLBACK = process.env.OUTBOUND_FALLBACK_CALLBACK || "/callback/holm";
-
 const AUTO_ENABLED = process.env.HOLM_AUTO_ENABLED === "1";
 const AUTO_INTERMEDIATE_MS = Number(process.env.HOLM_AUTO_INTERMEDIATE_MS || 500);
 const AUTO_FINAL_MS = Number(process.env.HOLM_AUTO_FINAL_MS || 2000);
@@ -94,6 +93,20 @@ function up(s) { return String(s || "").toUpperCase(); }
 
 const counters = { created: 0 };
 
+// === timers per application (ref -> { autoFinal, afterDoc }) ===
+const timers = new Map();
+
+function stopTimers(ref) {
+  const t = timers.get(ref);
+  if (!t) return;
+  if (t.autoFinal) clearTimeout(t.autoFinal);
+  if (t.afterDoc) clearTimeout(t.afterDoc);
+  timers.delete(ref);
+}
+
+
+
+
 function extractCallbacks(p) {
   const keys = Object.keys(p || {}).filter(k => k.endsWith("CallbackUrl"));
   const map = {};
@@ -133,17 +146,90 @@ function pickFinalStatus() {
   return Math.random() < AUTO_APPROVE_PROB ? "APPROVED" : "DECLINED";
 }
 
+
+// === callback retries with backoff ===
+const CB_MAX_RETRIES       = Number(process.env.HOLM_CB_MAX_RETRIES || 3);
+const CB_BASE_DELAY_MS     = Number(process.env.HOLM_CB_BASE_DELAY_MS || 500);
+const CB_JITTER_MS         = Number(process.env.HOLM_CB_JITTER_MS || 150);
+const CB_RETRY_ON_STATUSES = new Set([408, 429, 500, 502, 503, 504]);
+const CHAOS_DUP_PROB = Number(process.env.HOLM_CHAOS_DUPLICATE || 0);   // 0..1
+const CHAOS_OOO_PROB = Number(process.env.HOLM_CHAOS_OUTOFORDER || 0);  // 0..1
+
+
+
+function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
+
+async function postWithRetries(url, headers, payload) {
+  let attempt = 0, lastStatus = 0, lastText = "";
+  while (true) {
+    attempt++;
+    try {
+      const resp = await fetch(url, { method: "POST", headers, body: payload });
+      lastStatus = resp.status;
+      lastText   = await resp.text().catch(() => "");
+      if (resp.ok) return { ok: true, lastStatus, lastText };
+      if (!CB_RETRY_ON_STATUSES.has(resp.status) || attempt > CB_MAX_RETRIES) {
+        return { ok: false, lastStatus, lastText };
+      }
+    } catch (e) {
+      if (attempt > CB_MAX_RETRIES) return { ok: false, lastStatus: 0, lastText: String(e) };
+    }
+    const delay = CB_BASE_DELAY_MS * Math.pow(2, attempt - 1) + Math.floor(Math.random() * CB_JITTER_MS);
+    await sleep(delay);
+  }
+}
+
+
+
 async function sendStatusCallback(row, status, message = "") {
-  const urls = pickCallbackUrls(row.callbacks, status);
-  if (!urls?.length) return;
-  const body = { status: up(status), reference: row.reference, message: String(message || "") };
+  const nextStatus = up(status);
+  const isFinal = nextStatus === "APPROVED" || nextStatus === "REJECTED";
+
+  // защёлка: если уже был финал — второй финал не шлём
+  if (row.finalized && isFinal) {
+    return { skipped: "already_final" };
+  }
+
+  const urls = pickCallbackUrls(row.callbacks, nextStatus);
+  if (!urls?.length) return { error: "no_callback_url" };
+
+  const body = { status: nextStatus, reference: row.reference, message: String(message || "") };
   const payload = JSON.stringify(body);
   const signature = signDetachedJws(payload);
   const headers = { "Content-Type": "application/json", ...jwsHeaders(signature) };
   if (row.traceId) headers["X-Request-Id"] = String(row.traceId);
+
+  const forwarded = [];
   for (const url of urls) {
-    try { await fetch(url, { method: "POST", headers, body: payload }); } catch {}
+    const r = await postWithRetries(url, headers, payload);
+    forwarded.push({ url, status: r.lastStatus, text: r.lastText });
   }
+
+  // фиксация статуса и защёлка
+  row.status = normalizeStatus(nextStatus) || nextStatus;
+  if (isFinal) {
+    row.finalized = true;
+    stopTimers(row.reference); // тушим прочие таймеры
+  }
+  db.applications.set(row.reference, row);
+
+
+  // хаос: дубликат
+  if (Math.random() < CHAOS_DUP_PROB) {
+    setTimeout(() => postWithRetries(urls[0], headers, payload), 200 + Math.floor(Math.random() * 300));
+  }
+
+  // хаос: out-of-order (шлём PROCESSING рядом с финалом)
+  if (isFinal && Math.random() < CHAOS_OOO_PROB) {
+    const pb = JSON.stringify({ status: "PROCESSING", reference: row.reference, message: "chaos processing" });
+    const ps = signDetachedJws(pb);
+    const ph = { "Content-Type": "application/json", ...jwsHeaders(ps) };
+    if (row.traceId) ph["X-Request-Id"] = String(row.traceId);
+    postWithRetries(urls[0], ph, pb);
+  }
+
+
+  return { ok: true, forwarded };
 }
 
 // ===== app =====
@@ -228,27 +314,36 @@ app.post("/api/v1/applications", verifyJwt, async (req, res) => {
   // auto-behavior
   if (AUTO_ENABLED) {
     const row = db.applications.get(reference);
-    // промежуточный
+
+    // промежуточный (как и раньше)
     if (status === "BANK_ACCOUNT_STATEMENT_REQUIRED" || status === "VSAA_STATEMENT_REQUIRED") {
       setTimeout(async () => {
-        await sendStatusCallback(row, status, status === "VSAA_STATEMENT_REQUIRED" ? "doc required" : "open banking");
+        const r = db.applications.get(reference);
+        if (!r) return;
+        await sendStatusCallback(r, status, status === "VSAA_STATEMENT_REQUIRED" ? "doc required" : "open banking");
       }, AUTO_INTERMEDIATE_MS).unref();
     }
-    // финал
-    if (status === "VSAA_STATEMENT_REQUIRED") {
-      row._autoAwaitDoc = true;
-      db.applications.set(reference, row);
-    } else {
-      setTimeout(async () => {
+
+    // таймеры по веткам
+    if (status === "BANK_ACCOUNT_STATEMENT_REQUIRED") {
+      // только общий финал по таймеру
+      const h = setTimeout(async () => {
         const r = db.applications.get(reference);
         if (!r) return;
         const final = pickFinalStatus();
         await sendStatusCallback(r, final, "auto final");
-        const normalized = normalizeStatus(final);
-        if (normalized) { r.status = normalized; db.applications.set(reference, r); }
-      }, AUTO_FINAL_MS).unref();
+      }, AUTO_FINAL_MS);
+      timers.set(reference, { autoFinal: h });
+    }
+
+    if (status === "VSAA_STATEMENT_REQUIRED") {
+      // финал появится только после PATCH
+      row._autoAwaitDoc = true;
+      db.applications.set(reference, row);
+      timers.set(reference, { afterDoc: null });
     }
   }
+
 
   return ok(res, response);
 });
@@ -287,22 +382,29 @@ app.patch("/api/v1/applications/:reference/docs", verifyJwt, (req, res) => {
   const docType = String(req.body?.docType || "").toUpperCase();
   row.history = row.history || [];
   row.history.push({ at: new Date().toISOString(), event: "doc_received", docType });
+    // если документ по VSAA — переводим в PROCESSING (не обяз., но реалистично)
+  if (row.status === "VSAA_STATEMENT_REQUIRED" && docType === "VSAA") {
+    row.status = "PROCESSING";
+  }
   db.applications.set(row.reference, row);
 
-  // всегда делаем авто-финал для VSAA-дока (если авто включен)
-  if (AUTO_ENABLED && docType === "VSAA") {
-    setTimeout(async () => {
+  // авто-финал ТОЛЬКО для VSAA-ветки
+  if (AUTO_ENABLED && row.status === "PROCESSING" && docType === "VSAA") {
+    const h = setTimeout(async () => {
       const r = db.applications.get(row.reference);
       if (!r) return;
       const final = pickFinalStatus();
       await sendStatusCallback(r, final, "auto final after doc");
-      const normalized = normalizeStatus(final);
-      if (normalized) { r.status = normalized; db.applications.set(r.reference, r); }
       r._autoAwaitDoc = false;
-    }, AUTO_FINAL_AFTER_PATCH_MS).unref();
+      db.applications.set(r.reference, r);
+    }, AUTO_FINAL_AFTER_PATCH_MS);
+    const t = timers.get(row.reference) || {};
+    t.afterDoc = h;
+    timers.set(row.reference, t);
   }
 
   return res.status(202).json({ ok: true, reference: row.reference });
+
 });
 
 // simulate now
@@ -386,6 +488,8 @@ app.post("/simulate/fallback/:reference/:status", async (req, res) => {
 });
 
 console.log(listEndpoints(app));
+
+app.get("/health", (_req, res) => res.json({ ok: true, ts: new Date().toISOString() }));
 
 app.listen(PORT, () => {
   console.log(`HolmBank mock listening on :${PORT}`);
